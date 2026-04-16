@@ -1,6 +1,5 @@
 import json
 from typing import Dict, Any, List
-from venv import logger
 from src.core.constants import Constants
 from src.models.claude import ClaudeMessagesRequest, ClaudeMessage
 from src.core.config import config
@@ -98,9 +97,14 @@ def convert_claude_to_openai(
         openai_tools = []
         for tool in claude_request.tools:
             if tool.name and tool.name.strip():
+                # Include both nested and top-level function fields for compatibility
+                # with OpenAI Chat Completions, Azure-compatible gateways, and LiteLLM.
                 openai_tools.append(
                     {
                         "type": Constants.TOOL_FUNCTION,
+                        "name": tool.name,
+                        "description": tool.description or "",
+                        "parameters": tool.input_schema,
                         Constants.TOOL_FUNCTION: {
                             "name": tool.name,
                             "description": tool.description or "",

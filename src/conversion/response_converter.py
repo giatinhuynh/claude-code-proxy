@@ -5,6 +5,18 @@ from src.core.constants import Constants
 from src.models.claude import ClaudeMessagesRequest
 
 
+def _normalize_tool_arguments_chunk(raw_arguments) -> str:
+    """Normalize streamed tool argument chunks to a JSON-fragment string."""
+    if raw_arguments is None:
+        return ""
+    if isinstance(raw_arguments, str):
+        return raw_arguments
+    try:
+        return json.dumps(raw_arguments, ensure_ascii=False)
+    except Exception:
+        return str(raw_arguments)
+
+
 def convert_openai_to_claude_response(
     openai_response: dict, original_request: ClaudeMessagesRequest
 ) -> dict:
@@ -30,17 +42,22 @@ def convert_openai_to_claude_response(
     tool_calls = message.get("tool_calls", []) or []
     for tool_call in tool_calls:
         if tool_call.get("type") == Constants.TOOL_FUNCTION:
-            function_data = tool_call.get(Constants.TOOL_FUNCTION, {})
+            function_data = tool_call.get(Constants.TOOL_FUNCTION, {}) or {}
+            # Fallback for providers/gateways that flatten function fields.
+            tool_name = function_data.get("name") or tool_call.get("name") or "tool"
+            tool_args_raw = function_data.get("arguments")
+            if tool_args_raw is None:
+                tool_args_raw = tool_call.get("arguments", "{}")
             try:
-                arguments = json.loads(function_data.get("arguments", "{}"))
+                arguments = json.loads(tool_args_raw or "{}")
             except json.JSONDecodeError:
-                arguments = {"raw_arguments": function_data.get("arguments", "")}
+                arguments = {"raw_arguments": tool_args_raw or ""}
 
             content_blocks.append(
                 {
                     "type": Constants.CONTENT_TOOL_USE,
                     "id": tool_call.get("id", f"tool_{uuid.uuid4()}"),
-                    "name": function_data.get("name", ""),
+                    "name": tool_name,
                     "input": arguments,
                 }
             )
@@ -136,7 +153,6 @@ async def convert_openai_streaming_to_claude(
                                     "id": None,
                                     "name": None,
                                     "args_buffer": "",
-                                    "json_sent": False,
                                     "claude_index": None,
                                     "started": False
                                 }
@@ -148,9 +164,10 @@ async def convert_openai_streaming_to_claude(
                                 tool_call["id"] = tc_delta["id"]
                             
                             # Update function name and start content block if we have both id and name
-                            function_data = tc_delta.get(Constants.TOOL_FUNCTION, {})
-                            if function_data.get("name"):
-                                tool_call["name"] = function_data["name"]
+                            function_data = tc_delta.get(Constants.TOOL_FUNCTION, {}) or {}
+                            tool_name = function_data.get("name") or tc_delta.get("name")
+                            if tool_name:
+                                tool_call["name"] = tool_name
                             
                             # Start content block when we have complete initial data
                             if (tool_call["id"] and tool_call["name"] and not tool_call["started"]):
@@ -162,19 +179,15 @@ async def convert_openai_streaming_to_claude(
                                 yield f"event: {Constants.EVENT_CONTENT_BLOCK_START}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_START, 'index': claude_index, 'content_block': {'type': Constants.CONTENT_TOOL_USE, 'id': tool_call['id'], 'name': tool_call['name'], 'input': {}}}, ensure_ascii=False)}\n\n"
                             
                             # Handle function arguments
-                            if "arguments" in function_data and tool_call["started"] and function_data["arguments"] is not None:
-                                tool_call["args_buffer"] += function_data["arguments"]
-                                
-                                # Try to parse complete JSON and send delta when we have valid JSON
-                                try:
-                                    json.loads(tool_call["args_buffer"])
-                                    # If parsing succeeds and we haven't sent this JSON yet
-                                    if not tool_call["json_sent"]:
-                                        yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_call['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': tool_call['args_buffer']}}, ensure_ascii=False)}\n\n"
-                                        tool_call["json_sent"] = True
-                                except json.JSONDecodeError:
-                                    # JSON is incomplete, continue accumulating
-                                    pass
+                            raw_arguments = function_data.get("arguments")
+                            if raw_arguments is None:
+                                raw_arguments = tc_delta.get("arguments")
+                            if tool_call["started"] and raw_arguments is not None:
+                                args_chunk = _normalize_tool_arguments_chunk(raw_arguments)
+                                if args_chunk:
+                                    tool_call["args_buffer"] += args_chunk
+                                    # Anthropic tool streaming expects incremental JSON fragments.
+                                    yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_call['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': args_chunk}}, ensure_ascii=False)}\n\n"
 
                     # Handle finish reason
                     if finish_reason:
@@ -220,6 +233,7 @@ async def convert_openai_streaming_to_claude_with_cancellation(
     http_request: Request,
     openai_client,
     request_id: str,
+    openai_request: dict | None = None,
 ):
     """Convert OpenAI streaming response to Claude streaming format with cancellation support."""
 
@@ -295,7 +309,6 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                                     "id": None,
                                     "name": None,
                                     "args_buffer": "",
-                                    "json_sent": False,
                                     "claude_index": None,
                                     "started": False
                                 }
@@ -307,9 +320,10 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                                 tool_call["id"] = tc_delta["id"]
                             
                             # Update function name and start content block if we have both id and name
-                            function_data = tc_delta.get(Constants.TOOL_FUNCTION, {})
-                            if function_data.get("name"):
-                                tool_call["name"] = function_data["name"]
+                            function_data = tc_delta.get(Constants.TOOL_FUNCTION, {}) or {}
+                            tool_name = function_data.get("name") or tc_delta.get("name")
+                            if tool_name:
+                                tool_call["name"] = tool_name
                             
                             # Start content block when we have complete initial data
                             if (tool_call["id"] and tool_call["name"] and not tool_call["started"]):
@@ -321,19 +335,15 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                                 yield f"event: {Constants.EVENT_CONTENT_BLOCK_START}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_START, 'index': claude_index, 'content_block': {'type': Constants.CONTENT_TOOL_USE, 'id': tool_call['id'], 'name': tool_call['name'], 'input': {}}}, ensure_ascii=False)}\n\n"
                             
                             # Handle function arguments
-                            if "arguments" in function_data and tool_call["started"] and function_data["arguments"] is not None:
-                                tool_call["args_buffer"] += function_data["arguments"]
-                                
-                                # Try to parse complete JSON and send delta when we have valid JSON
-                                try:
-                                    json.loads(tool_call["args_buffer"])
-                                    # If parsing succeeds and we haven't sent this JSON yet
-                                    if not tool_call["json_sent"]:
-                                        yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_call['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': tool_call['args_buffer']}}, ensure_ascii=False)}\n\n"
-                                        tool_call["json_sent"] = True
-                                except json.JSONDecodeError:
-                                    # JSON is incomplete, continue accumulating
-                                    pass
+                            raw_arguments = function_data.get("arguments")
+                            if raw_arguments is None:
+                                raw_arguments = tc_delta.get("arguments")
+                            if tool_call["started"] and raw_arguments is not None:
+                                args_chunk = _normalize_tool_arguments_chunk(raw_arguments)
+                                if args_chunk:
+                                    tool_call["args_buffer"] += args_chunk
+                                    # Anthropic tool streaming expects incremental JSON fragments.
+                                    yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_call['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': args_chunk}}, ensure_ascii=False)}\n\n"
 
                     # Handle finish reason
                     if finish_reason:
@@ -373,6 +383,64 @@ async def convert_openai_streaming_to_claude_with_cancellation(
         }
         yield f"event: error\ndata: {json.dumps(error_event, ensure_ascii=False)}\n\n"
         return
+
+    # Some OpenAI-compatible providers return finish_reason=tool_calls in streaming
+    # but omit actual tool_calls deltas. Recover by doing a non-stream request.
+    has_streamed_tool_calls = any(
+        tool_data.get("started") for tool_data in current_tool_calls.values()
+    )
+    if (
+        final_stop_reason == Constants.STOP_TOOL_USE
+        and not has_streamed_tool_calls
+        and openai_request is not None
+    ):
+        try:
+            logger.info(
+                "Tool-use stop without streamed tool deltas; using non-stream fallback"
+            )
+            fallback_request = dict(openai_request)
+            fallback_request["stream"] = False
+            fallback_request.pop("stream_options", None)
+            fallback_response = await openai_client.create_chat_completion(
+                fallback_request
+            )
+
+            fallback_choices = fallback_response.get("choices", [])
+            fallback_message = (
+                fallback_choices[0].get("message", {}) if fallback_choices else {}
+            )
+            fallback_tool_calls = fallback_message.get("tool_calls", []) or []
+
+            for i, tool_call in enumerate(fallback_tool_calls):
+                if tool_call.get("type") != Constants.TOOL_FUNCTION:
+                    continue
+
+                function_data = tool_call.get(Constants.TOOL_FUNCTION, {}) or {}
+                tool_name = function_data.get("name") or tool_call.get("name") or "tool"
+                raw_arguments = function_data.get("arguments")
+                if raw_arguments is None:
+                    raw_arguments = tool_call.get("arguments")
+
+                tool_block_counter += 1
+                claude_index = text_block_index + tool_block_counter
+                yield f"event: {Constants.EVENT_CONTENT_BLOCK_START}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_START, 'index': claude_index, 'content_block': {'type': Constants.CONTENT_TOOL_USE, 'id': tool_call.get('id', f'tool_{i}'), 'name': tool_name, 'input': {}}}, ensure_ascii=False)}\n\n"
+
+                args_chunk = _normalize_tool_arguments_chunk(raw_arguments)
+                if args_chunk:
+                    yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': claude_index, 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': args_chunk}}, ensure_ascii=False)}\n\n"
+
+                current_tool_calls[f"fallback_{i}"] = {
+                    "started": True,
+                    "claude_index": claude_index,
+                }
+
+            if not fallback_tool_calls:
+                # Avoid emitting invalid tool_use stop reason with no tool blocks.
+                final_stop_reason = Constants.STOP_END_TURN
+        except Exception as fallback_error:
+            logger.warning(f"Non-stream tool fallback failed: {fallback_error}")
+            # Avoid emitting invalid tool_use stop reason with no tool blocks.
+            final_stop_reason = Constants.STOP_END_TURN
 
     # Send final SSE events
     yield f"event: {Constants.EVENT_CONTENT_BLOCK_STOP}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_STOP, 'index': text_block_index}, ensure_ascii=False)}\n\n"
